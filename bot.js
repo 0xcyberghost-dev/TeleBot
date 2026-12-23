@@ -25,6 +25,9 @@ const KNOWLEDGE_DIR = path.join(__dirname, "knowledge");
 
 const TG_API = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}`;
 const GROQ_API = "https://api.groq.com/openai/v1/chat/completions";
+const NVD_API = "https://services.nvd.nist.gov/rest/json/cves/2.0";
+const CISA_KEV_URL =
+  "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 
 const MAX_SEEN_IDS = 1000;
 const seenUpdateIds = new Set();
@@ -75,6 +78,38 @@ async function initDb() {
     CREATE TABLE IF NOT EXISTS pinned_memories (
       id SERIAL PRIMARY KEY,
       content TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS targets (
+      id SERIAL PRIMARY KEY,
+      domain TEXT NOT NULL UNIQUE,
+      stack_notes TEXT NOT NULL DEFAULT '',
+      fp_notes TEXT NOT NULL DEFAULT '',
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS findings (
+      id SERIAL PRIMARY KEY,
+      target_id INTEGER REFERENCES targets(id) ON DELETE CASCADE,
+      title TEXT NOT NULL,
+      endpoint TEXT NOT NULL DEFAULT '',
+      severity TEXT NOT NULL DEFAULT 'medium',
+      status TEXT NOT NULL DEFAULT 'open',
+      evidence TEXT NOT NULL DEFAULT '',
+      remediation TEXT NOT NULL DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS lessons (
+      id SERIAL PRIMARY KEY,
+      topic TEXT NOT NULL,
+      mechanic TEXT NOT NULL,
+      verification TEXT NOT NULL DEFAULT '',
+      fix TEXT NOT NULL DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
   `);
@@ -136,6 +171,16 @@ async function loadKnowledgeFiles() {
       console.error("Failed reading knowledge folder:", err.message);
     }
     return "";
+  }
+}
+
+async function fetchWithTimeout(url, timeoutMs = 9000) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { signal: controller.signal });
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -230,6 +275,131 @@ async function checkDns(domain) {
     "TXT Records:",
     txtFormatted,
   ].join("\n");
+}
+
+async function lookupKevIds(cveIds) {
+  if (!cveIds.length) return new Set();
+  try {
+    const res = await fetchWithTimeout(CISA_KEV_URL, 8000);
+    if (!res.ok) return new Set();
+    const data = await res.json();
+    const wanted = new Set(cveIds.map((id) => id.toUpperCase()));
+    const matched = new Set();
+    for (const item of data.vulnerabilities || []) {
+      const id = String(item.cveID || "").toUpperCase();
+      if (wanted.has(id)) matched.add(id);
+    }
+    return matched;
+  } catch {
+    return new Set();
+  }
+}
+
+async function checkCve(rawQuery) {
+  const q = rawQuery.trim();
+  if (!q) {
+    return "Usage: /cve <CVE-ID or keyword/product>\nExample: /cve CVE-2021-44228 or /cve express";
+  }
+
+  const isCveId = /^CVE-\d{4}-\d{4,}$/i.test(q);
+  const url = isCveId
+    ? `${NVD_API}?cveId=${encodeURIComponent(q.toUpperCase())}`
+    : `${NVD_API}?keywordSearch=${encodeURIComponent(q)}&resultsPerPage=4`;
+
+  try {
+    const res = await fetchWithTimeout(url, 10000);
+    if (!res.ok) {
+      return `NVD lookup returned HTTP ${res.status}. Try again in a few seconds or pass a specific CVE ID.`;
+    }
+
+    const data = await res.json();
+    const items = (data.vulnerabilities || []).slice(0, 4);
+    if (!items.length) {
+      return `No NVD entries found for "${q}".`;
+    }
+
+    const parsed = items.map((entry) => {
+      const cve = entry.cve || {};
+      const id = cve.id || "UNKNOWN";
+      const descObj =
+        (cve.descriptions || []).find((d) => d.lang === "en") ||
+        (cve.descriptions || [])[0];
+      const desc = (descObj?.value || "No description available.")
+        .replace(/\s+/g, " ")
+        .trim();
+      const shortDesc = desc.length > 220 ? `${desc.slice(0, 217)}...` : desc;
+
+      const v31 = cve.metrics?.cvssMetricV31?.[0]?.cvssData;
+      const v30 = cve.metrics?.cvssMetricV30?.[0]?.cvssData;
+      const score = v31?.baseScore ?? v30?.baseScore ?? null;
+      const severity = v31?.baseSeverity ?? v30?.baseSeverity ?? "N/A";
+      const scoreText = score !== null ? `${score} (${severity})` : severity;
+
+      return { id, scoreText, shortDesc };
+    });
+
+    const kevSet = await lookupKevIds(parsed.map((p) => p.id));
+
+    const blocks = parsed.map((p) => {
+      const kevTag = kevSet.has(p.id.toUpperCase()) ? " [CISA KEV: YES]" : "";
+      return [
+        `• ${p.id}${kevTag} — CVSS: ${p.scoreText}`,
+        `  ${p.shortDesc}`,
+      ].join("\n");
+    });
+
+    return [
+      `CVE LOOKUP — ${q}`,
+      "",
+      blocks.join("\n\n"),
+    ].join("\n");
+  } catch (err) {
+    return `CVE lookup failed: ${err.message}`;
+  }
+}
+
+function getWordlistRecommendation(rawGoal) {
+  const goal = rawGoal.trim().toLowerCase();
+  if (!goal) {
+    return [
+      "WORDLIST GUIDE",
+      "",
+      "Usage: /wordlist <goal or stack>",
+      "Examples: /wordlist quick web, /wordlist api params, /wordlist target js",
+      "",
+      "Core SecLists paths:",
+      "  • Fast baseline: Discovery/Web-Content/common.txt",
+      "  • Real dirs & files: Discovery/Web-Content/raft-large-directories.txt & raft-large-files.txt",
+      "  • Param discovery: Discovery/Web-Content/burp-parameter-names.txt",
+    ].join("\n");
+  }
+
+  const lines = [`WORDLIST STRATEGY — ${rawGoal.trim()}`, ""];
+
+  if (goal.includes("param") || goal.includes("query") || goal.includes("idor") || goal.includes("api")) {
+    lines.push("Recommended Lists:");
+    lines.push("  • SecLists: Discovery/Web-Content/burp-parameter-names.txt");
+    lines.push("  • SecLists: Discovery/Web-Content/common.txt (for /api, /v1, /graphql, /auth prefixes)");
+    lines.push("");
+    lines.push("Triage Tip:");
+    lines.push("  • Start with common parameter names and routes observed in JS/network traffic before running huge generic lists.");
+  } else if (goal.includes("js") || goal.includes("target") || goal.includes("custom") || goal.includes("spa")) {
+    lines.push("Recommended Approach:");
+    lines.push("  • Build a target-specific wordlist from the app's own JS bundles, routes, and visible terms first.");
+    lines.push("  • Pair with SecLists Discovery/Web-Content/common.txt for standard config/well-known paths.");
+    lines.push("");
+    lines.push("Triage Tip:");
+    lines.push("  • Single-page apps and APIs often expose real route names in client bundles that generic lists miss.");
+  } else {
+    lines.push("Recommended Lists:");
+    lines.push("  • Stage 1 (fast sanity): SecLists Discovery/Web-Content/common.txt");
+    lines.push("  • Stage 2 (deeper paths): SecLists Discovery/Web-Content/raft-large-directories.txt & raft-large-files.txt");
+    lines.push("");
+    lines.push("Triage Tip:");
+    lines.push("  • Baseline response length and status codes first so wildcard catch-alls and soft-404s don't waste time.");
+  }
+
+  return lines.join("\n");
 }
 
 const BASE_SYSTEM_PROMPT = `You are my personal technical co-pilot, info-dump organizer, and authorized security testing assistant.
@@ -361,6 +531,8 @@ async function handleMessage(msg) {
         "Quick checks:",
         "/headers <url> — inspect HTTP response & security headers",
         "/dns <domain> — check A, CNAME, MX & TXT records",
+        "/cve <id or query> — query NVD & CISA KEV status",
+        "/wordlist <goal> — targeted wordlist guidance",
         "",
         "Memory commands:",
         "/pin <rule or lesson> — save a permanent rule",
@@ -410,6 +582,16 @@ async function handleMessage(msg) {
       return sendMessage(chatId, "Usage: /dns <domain>");
     }
     return sendMessage(chatId, await checkDns(domain));
+  }
+
+  if (text === "/cve" || text.startsWith("/cve ")) {
+    const query = text.replace(/^\/cve\s*/i, "").trim();
+    return sendMessage(chatId, await checkCve(query));
+  }
+
+  if (text === "/wordlist" || text.startsWith("/wordlist ")) {
+    const goal = text.replace(/^\/wordlist\s*/i, "").trim();
+    return sendMessage(chatId, getWordlistRecommendation(goal));
   }
 
   const { mode, input } = parseModeAndInput(text);

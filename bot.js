@@ -386,7 +386,7 @@ async function handleMessage(msg) {
   const [knowledgeText, pinnedMemories, recentNotes] = await Promise.all([
     loadKnowledgeFiles(),
     getPinnedMemories(),
-    getRecentNotes(8),
+    getRecentNotes(3),
   ]);
 
   await saveNote(tag, text);

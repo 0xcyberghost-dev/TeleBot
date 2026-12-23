@@ -615,36 +615,72 @@ function getWordlistRecommendation(rawGoal) {
       "Usage: /wordlist <goal or stack>",
       "Examples: /wordlist quick web, /wordlist api params, /wordlist target js",
       "",
-      "Core SecLists paths:",
-      "  • Fast baseline: Discovery/Web-Content/common.txt",
-      "  • Real dirs & files: Discovery/Web-Content/raft-large-directories.txt & raft-large-files.txt",
-      "  • Param discovery: Discovery/Web-Content/burp-parameter-names.txt",
+      "RECOMMENDED LISTS",
+      "  • Quick baseline: SecLists Discovery/Web-Content/common.txt",
+      "  • Deeper dirs & files: SecLists Discovery/Web-Content/raft-large-directories.txt & raft-large-files.txt",
+      "  • Query & JSON params: SecLists Discovery/Web-Content/burp-parameter-names.txt",
+      "",
+      "STARTER FUZZ COMMAND",
+      "",
+      "```bash",
+      "ffuf -w /usr/share/seclists/Discovery/Web-Content/common.txt -u https://TARGET/FUZZ -mc 200,204,301,302,307,401,403",
+      "```",
     ].join("\n");
   }
 
   const lines = [`WORDLIST STRATEGY — ${rawGoal.trim()}`, ""];
 
   if (goal.includes("param") || goal.includes("query") || goal.includes("idor") || goal.includes("api")) {
-    lines.push("Recommended Lists:");
-    lines.push("  • SecLists: Discovery/Web-Content/burp-parameter-names.txt");
-    lines.push("  • SecLists: Discovery/Web-Content/common.txt (for /api, /v1, /graphql, /auth prefixes)");
+    lines.push("RECOMMENDED LISTS");
+    lines.push("  • Query & body keys: SecLists Discovery/Web-Content/burp-parameter-names.txt");
+    lines.push("  • API/auth route prefixes: SecLists Discovery/Web-Content/common.txt");
     lines.push("");
-    lines.push("Triage Tip:");
-    lines.push("  • Start with common parameter names and routes observed in JS/network traffic before running huge generic lists.");
+    lines.push("FUZZ COMMANDS");
+    lines.push("");
+    lines.push("```bash");
+    lines.push("ffuf -w /usr/share/seclists/Discovery/Web-Content/burp-parameter-names.txt -u 'https://TARGET/api/item?FUZZ=test' -mc 200,301,302,400,401,403");
+    lines.push("```");
+    lines.push("");
+    lines.push("```bash");
+    lines.push("ffuf -w /usr/share/seclists/Discovery/Web-Content/common.txt -u https://TARGET/FUZZ -mc 200,201,204,301,302,401,403");
+    lines.push("```");
+    lines.push("");
+    lines.push("TRIAGE TIP");
+    lines.push("  • Test a bogus parameter name first, note its response size, and filter noise with -fs <size> or -fw <words>.");
   } else if (goal.includes("js") || goal.includes("target") || goal.includes("custom") || goal.includes("spa")) {
-    lines.push("Recommended Approach:");
-    lines.push("  • Build a target-specific wordlist from the app's own JS bundles, routes, and visible terms first.");
-    lines.push("  • Pair with SecLists Discovery/Web-Content/common.txt for standard config/well-known paths.");
+    lines.push("RECOMMENDED APPROACH");
+    lines.push("  • Build a custom wordlist from routes, endpoints, and identifiers found in JS bundles and traffic first.");
+    lines.push("  • Pair with SecLists Discovery/Web-Content/common.txt for standard config and auth paths.");
     lines.push("");
-    lines.push("Triage Tip:");
-    lines.push("  • Single-page apps and APIs often expose real route names in client bundles that generic lists miss.");
+    lines.push("FUZZ COMMANDS");
+    lines.push("");
+    lines.push("```bash");
+    lines.push("ffuf -w custom-target-routes.txt -u https://TARGET/FUZZ -mc 200,301,302,401,403");
+    lines.push("```");
+    lines.push("");
+    lines.push("```bash");
+    lines.push("ffuf -w /usr/share/seclists/Discovery/Web-Content/common.txt -u https://TARGET/FUZZ -mc 200,301,302,401,403 -fs 0");
+    lines.push("```");
+    lines.push("");
+    lines.push("TRIAGE TIP");
+    lines.push("  • Single-page apps often return 200 on index.html for unknown routes, so filter soft-404s by response size (-fs).");
   } else {
-    lines.push("Recommended Lists:");
-    lines.push("  • Stage 1 (fast sanity): SecLists Discovery/Web-Content/common.txt");
-    lines.push("  • Stage 2 (deeper paths): SecLists Discovery/Web-Content/raft-large-directories.txt & raft-large-files.txt");
+    lines.push("RECOMMENDED LISTS");
+    lines.push("  • Stage 1 fast baseline: SecLists Discovery/Web-Content/common.txt");
+    lines.push("  • Stage 2 deeper content: SecLists Discovery/Web-Content/raft-large-directories.txt & raft-large-files.txt");
     lines.push("");
-    lines.push("Triage Tip:");
-    lines.push("  • Baseline response length and status codes first so wildcard catch-alls and soft-404s don't waste time.");
+    lines.push("FUZZ COMMANDS");
+    lines.push("");
+    lines.push("```bash");
+    lines.push("ffuf -w /usr/share/seclists/Discovery/Web-Content/common.txt -u https://TARGET/FUZZ -mc 200,204,301,302,307,401,403");
+    lines.push("```");
+    lines.push("");
+    lines.push("```bash");
+    lines.push("ffuf -w /usr/share/seclists/Discovery/Web-Content/raft-large-directories.txt -u https://TARGET/FUZZ -mc 200,301,302,401,403 -fs <soft404_size>");
+    lines.push("```");
+    lines.push("");
+    lines.push("TRIAGE TIP");
+    lines.push("  • Check a non-existent path first to catch wildcard catch-alls or soft-404 sizes before running large lists.");
   }
 
   return lines.join("\n");
@@ -662,44 +698,45 @@ Output Layout Rules (Strictly Follow):
 
 const MODE_INSTRUCTIONS = {
   build: `MODE: /build (Software & Architecture)
-- Structure with clear sections: APPROACH, IMPLEMENTATION STEPS, SECURITY & EDGE CASES.
-- Give concrete file/endpoint/schema/code steps tailored to my stack. Avoid bloat.`,
+- Use ONLY these sections: APPROACH, IMPLEMENTATION STEPS, SECURITY & EDGE CASES.
+- Keep paragraphs to 2 sentences max and use "  • " bullets.
+- Put every CLI command inside its own standalone \`\`\`bash block on its own lines.`,
 
   recon: `MODE: /recon (Authorized Reconnaissance & Pentest Triage)
-- Structure with clear sections: ATTACK SURFACE, STEP-BY-STEP WORKFLOW, FALSE POSITIVES, TOP MANUAL CHECKS.
-- Keep pipeline step outputs aligned with the next step's input format and use verified CLI syntax only.`,
+- Use ONLY these sections: ATTACK SURFACE, WORKFLOW, FALSE POSITIVES, MANUAL CHECKS.
+- Keep it concise and focused on the top checks; do not dump huge multi-tool pipelines.
+- Put every CLI command inside its own standalone \`\`\`bash block on its own lines.`,
 
   plan: `MODE: /plan (Execution & Prioritization)
-- Structure with clear sections: ACTION ITEMS, BLOCKERS & RISKS, PARKED IDEAS, NEXT STEP.
-- End with one concrete next action to take right now.`,
+- Use ONLY these sections: ACTION ITEMS, BLOCKERS, PARKED IDEAS, NEXT STEP.
+- Keep bullets short ("  • ") and end with one immediate action.`,
 
   triage: `MODE: /triage (Raw Headers, Cookies, JS & Response Triage)
-- Structure with clear sections: OBSERVED SIGNALS, TOP FINDINGS & WHY, MANUAL VERIFICATION, HARDENING FIX.
-- Rank leads by impact and cover cookie flags, headers, CORS, or exposed secrets/routes.`,
+- Use ONLY these sections: SIGNALS, TOP FINDINGS, MANUAL CHECKS, FIX.
+- Rank leads by impact and keep each bullet to 1-2 lines.`,
 
   diff: `MODE: /diff (Request & Response Comparison for Auth / IDOR Clues)
-- Structure with clear sections: KEY DIFFERENCES, ACCESS CONTROL / IDOR CLUES, VERIFICATION STEPS, REMEDIATION.
-- Compare status codes, headers, body shape, error messages, and auth/role context.`,
+- Use ONLY these sections: DIFFERENCES, ACCESS CLUES, VERIFY, FIX.
+- Compare status codes, headers, body shape, and auth/role context clearly.`,
 
   review: `MODE: /review (Builder-vs.-Breaker Code Review)
-- Structure with clear sections: BREAKER VIEW (FLAWS), BUILDER VIEW (CLEAN FIX), HOW TO VERIFY.
-- Spot access control, ownership, input validation, injection, or config risks first, then show the clean fix.`,
+- Use ONLY these sections: BREAKER FLAWS, BUILDER FIX, VERIFY.
+- Put any fix or verification command inside its own standalone \`\`\`bash block.`,
 
   drill: `MODE: /drill (Interactive Bug-Bounty & Security Practice Drill)
-- Structure with clear sections: SCENARIO, YOUR TASK, HINT / CHECKLIST.
-- If the user submits their own test plan or answer, structure with: WHAT YOU NAILED, MISSED ANGLES & TRAPS, CLEAN FIX.`,
+- Use ONLY these sections: SCENARIO, YOUR TASK, CHECKLIST.
+- If grading a user answer, use: NAILED IT, MISSED ANGLES, CLEAN FIX.`,
 
   curl: `MODE: /curl (Standalone Curl Builder & Flag Explainer)
-- Structure with clear sections: COMMAND, FLAG BREAKDOWN, WHAT TO WATCH FOR.
-- Put the exact verified \`curl\` command inside its own standalone \`\`\`bash block under COMMAND.
-- Under FLAG BREAKDOWN, list each flag used and explain what it does in plain language.
-- Never invent non-existent \`curl\` flags.`,
+- Use ONLY these sections: COMMAND, FLAG BREAKDOWN, WHAT TO WATCH FOR.
+- Under COMMAND, output ONE standalone \`\`\`bash block containing only the curl command.
+- Under FLAG BREAKDOWN, list each flag with "  • -flag: plain explanation".
+- Under WHAT TO WATCH FOR, write 2-3 short "  • " bullets. Do not include extra commands or side sections.`,
 
   general: `MODE: Auto-Triage
-- Structure cleanly with clear section labels and blank lines.
-- If raw notes: ACTION ITEMS, BLOCKERS / BUGS, PARKED IDEAS, NEXT STEP.
-- If recon/output: SUMMARY, TOP MANUAL CHECKS, NEXT COMMAND.
-- If build/code question: DIRECT ANSWER, STEPS & SECURITY CHECKS.`,
+- Use clear UPPERCASE section labels with blank lines around sections.
+- Keep paragraphs short (2 sentences max) and use "  • " bullets.
+- Put every CLI command inside its own standalone \`\`\`bash block on its own lines.`,
 };
 
 function parseModeAndInput(text) {
@@ -722,8 +759,15 @@ function extractCommandBlocks(text) {
 
   return parts
     .map((part) => {
-      if (part.startsWith("```") && part.endsWith("```")) {
-        return part.trim();
+      const fenceMatch = part.match(/^```([a-zA-Z0-9_-]*)\n([\s\S]*?)```$/);
+      if (fenceMatch) {
+        const lang = (fenceMatch[1] || "bash").trim();
+        const body = fenceMatch[2]
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .join("\n");
+        return body ? `\n\`\`\`${lang}\n${body}\n\`\`\`\n` : "";
       }
 
       const lines = part.split("\n");
@@ -754,10 +798,9 @@ function extractCommandBlocks(text) {
         }
       }
 
-      return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+      return out.join("\n");
     })
-    .filter(Boolean)
-    .join("\n\n");
+    .join("\n");
 }
 
 function formatTelegramText(rawText) {
@@ -772,6 +815,7 @@ function formatTelegramText(rawText) {
 
     const lines = part
       .split("\n")
+      .filter((line) => !/^\s*[-*_]{3,}\s*$/.test(line))
       .filter((line) => !/^\s*\|?[\s:-]+\|[\s|:-]*$/.test(line))
       .map((line) => {
         if (/^\s*\|.*\|\s*$/.test(line)) {
@@ -784,13 +828,20 @@ function formatTelegramText(rawText) {
             .filter(Boolean);
           return cells.length ? `  • ${cells.join(" — ")}` : "";
         }
-        return line.replace(/[ \t]+$/g, "");
+
+        return line
+          .replace(/^#{1,6}\s+/, "")
+          .replace(/\*\*([^*]+)\*\*/g, "$1")
+          .replace(/^[ \t]*[-*]\s+/, "  • ")
+          .replace(/[ \t]+$/g, "");
       });
 
-    return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+    return lines.join("\n");
   });
 
-  return extractCommandBlocks(cleanedParts.filter(Boolean).join("\n\n"));
+  return extractCommandBlocks(cleanedParts.join("\n"))
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 async function askGroq(mode, userInput, knowledgeText, pinnedMemories, recentNotes) {
@@ -970,7 +1021,7 @@ async function handleMessage(msg) {
         "  • /headers <url> — inspect HTTP response & security headers",
         "  • /dns <domain> — check A, CNAME, MX & TXT records",
         "  • /cve <id or query> — query NVD & CISA KEV status",
-        "  • /wordlist <goal> — targeted wordlist guidance",
+        "  • /wordlist <goal> — targeted wordlist & ffuf commands",
         "",
         "TRACKER COMMANDS",
         "  • /target <domain> | <stack> | <fp_notes> — save/update target",

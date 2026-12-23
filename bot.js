@@ -1,4 +1,5 @@
 import "dotenv/config";
+import dns from "node:dns/promises";
 import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
@@ -123,6 +124,72 @@ async function loadKnowledgeFiles() {
   }
 }
 
+async function checkHeaders(input) {
+  const cleaned = input.trim();
+  const target = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const res = await fetch(target, {
+      method: "GET",
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    const keys = [
+      "server",
+      "content-security-policy",
+      "strict-transport-security",
+      "x-frame-options",
+      "x-content-type-options",
+      "access-control-allow-origin",
+      "location",
+    ];
+    const lines = [`HTTP ${res.status} — ${target}`];
+    for (const k of keys) {
+      const val = res.headers.get(k);
+      if (val) lines.push(`${k}: ${val}`);
+    }
+    if (lines.length === 1) lines.push("No notable security headers found.");
+    return lines.join("\n");
+  } catch (err) {
+    return `Header check failed: ${err.message}`;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function checkDns(domain) {
+  const host = domain.replace(/^https?:\/\//i, "").split("/")[0].trim();
+  if (!host) return "Usage: /dns <domain>";
+
+  const safe = async (fn) => {
+    try {
+      return await fn();
+    } catch {
+      return [];
+    }
+  };
+
+  const [a, cname, mx, txt] = await Promise.all([
+    safe(() => dns.resolve4(host)),
+    safe(() => dns.resolveCname(host)),
+    safe(() => dns.resolveMx(host)),
+    safe(() => dns.resolveTxt(host)),
+  ]);
+
+  const out = [`DNS — ${host}`];
+  out.push(`A: ${a.length ? a.join(", ") : "none"}`);
+  out.push(`CNAME: ${cname.length ? cname.join(", ") : "none"}`);
+  out.push(
+    `MX: ${mx.length ? mx.map((r) => `${r.exchange} (${r.priority})`).join(", ") : "none"}`
+  );
+  out.push(
+    `TXT: ${txt.length ? txt.map((t) => t.join("")).join(" | ") : "none"}`
+  );
+  return out.join("\n");
+}
+
 const BASE_SYSTEM_PROMPT = `You are my personal technical co-pilot, info-dump organizer, and authorized security testing assistant.
 
 Core Operating Rules:
@@ -194,7 +261,7 @@ async function askGroq(mode, userInput, knowledgeText, pinnedMemories, recentNot
         { role: "user", content: userInput },
       ],
       temperature: 0.35,
-      max_tokens: 1200,
+      max_tokens: 1800,
     }),
   });
 
@@ -242,6 +309,10 @@ async function handleMessage(msg) {
         "/recon <notes/output> — attack surface & manual checks",
         "/plan <brain dump> — tasks, blockers, parked ideas & next step",
         "",
+        "Quick checks:",
+        "/headers <url> — inspect HTTP response & security headers",
+        "/dns <domain> — check A, CNAME, MX & TXT records",
+        "",
         "Memory commands:",
         "/pin <rule or lesson> — save a permanent rule",
         "/notes — view last 10 saved notes",
@@ -274,6 +345,22 @@ async function handleMessage(msg) {
     }
     const saved = await pinMemory(ruleText);
     return sendMessage(chatId, `Pinned #${saved.id}: ${saved.content}`);
+  }
+
+  if (text === "/headers" || text.startsWith("/headers ")) {
+    const target = text.replace(/^\/headers\s*/i, "").trim();
+    if (!target) {
+      return sendMessage(chatId, "Usage: /headers <url or domain>");
+    }
+    return sendMessage(chatId, await checkHeaders(target));
+  }
+
+  if (text === "/dns" || text.startsWith("/dns ")) {
+    const domain = text.replace(/^\/dns\s*/i, "").trim();
+    if (!domain) {
+      return sendMessage(chatId, "Usage: /dns <domain>");
+    }
+    return sendMessage(chatId, await checkDns(domain));
   }
 
   const { mode, input } = parseModeAndInput(text);

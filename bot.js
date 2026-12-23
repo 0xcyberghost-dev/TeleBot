@@ -26,6 +26,21 @@ const KNOWLEDGE_DIR = path.join(__dirname, "knowledge");
 const TG_API = `https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}`;
 const GROQ_API = "https://api.groq.com/openai/v1/chat/completions";
 
+const MAX_SEEN_IDS = 1000;
+const seenUpdateIds = new Set();
+const seenMessageKeys = new Set();
+
+function markSeen(set, key) {
+  if (!key) return false;
+  if (set.has(key)) return true;
+  set.add(key);
+  if (set.size > MAX_SEEN_IDS) {
+    const oldest = set.values().next().value;
+    set.delete(oldest);
+  }
+  return false;
+}
+
 const hasValidDbUrl =
   DATABASE_URL &&
   DATABASE_URL.trim() !== "" &&
@@ -151,7 +166,7 @@ async function checkHeaders(input) {
     const found = keys
       .map((k) => {
         const val = res.headers.get(k);
-        return val ? `  • ${k}: ${val}` : null;
+        return val ? `- ${k}: ${val}` : null;
       })
       .filter(Boolean);
 
@@ -161,7 +176,7 @@ async function checkHeaders(input) {
       `Status: ${res.status}`,
       "",
       "Headers Found:",
-      found.length ? found.join("\n") : "  • none from checked list",
+      found.length ? found.join("\n") : "- none from checked list",
     ].join("\n");
   } catch (err) {
     return `Header check failed: ${err.message}`;
@@ -320,10 +335,17 @@ async function handleMessage(msg) {
   const chatId = msg.chat?.id;
   const userId = String(msg.from?.id || "");
   const text = (msg.text || "").trim();
-  console.log("Incoming:", { userId, expected: String(ALLOWED_USER_ID), text });
 
   if (userId !== String(ALLOWED_USER_ID)) return;
   if (!text) return;
+
+  const msgKey = chatId && msg.message_id ? `${chatId}:${msg.message_id}` : null;
+  if (msgKey && markSeen(seenMessageKeys, msgKey)) {
+    console.log("Skipping duplicate message:", msgKey);
+    return;
+  }
+
+  console.log("Incoming:", { userId, expected: String(ALLOWED_USER_ID), text });
 
   if (text === "/start") {
     return sendMessage(
@@ -464,7 +486,13 @@ async function poll() {
       }
       if (Array.isArray(data.result)) {
         for (const update of data.result) {
-          offset = update.update_id + 1;
+          if (update.update_id < offset) continue;
+          if (markSeen(seenUpdateIds, String(update.update_id))) {
+            console.log("Skipping duplicate update_id:", update.update_id);
+            offset = Math.max(offset, update.update_id + 1);
+            continue;
+          }
+          offset = Math.max(offset, update.update_id + 1);
           if (update.message) {
             await handleMessage(update.message);
           }

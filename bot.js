@@ -1,5 +1,6 @@
 import "dotenv/config";
 import fs from "node:fs/promises";
+import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
@@ -10,6 +11,7 @@ const {
   GROQ_API_KEY,
   GROQ_MODEL = "openai/gpt-oss-120b",
   DATABASE_URL,
+  PORT = 3000,
 } = process.env;
 
 if (!TELEGRAM_BOT_TOKEN || !ALLOWED_USER_ID || !GROQ_API_KEY) {
@@ -31,6 +33,17 @@ const hasValidDbUrl =
 const pool = hasValidDbUrl
   ? new pg.Pool({ connectionString: DATABASE_URL })
   : null;
+
+function startHealthServer() {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("OK");
+  });
+
+  server.listen(Number(PORT), "0.0.0.0", () => {
+    console.log(`Health server listening on 0.0.0.0:${PORT}`);
+  });
+}
 
 async function initDb() {
   if (!pool) return;
@@ -312,14 +325,15 @@ async function verifyBotToken() {
       console.log(`Connected to Telegram bot: @${data.result.username} (id: ${data.result.id})`);
       return;
     } catch (err) {
-      console.error("Network error reaching Telegram, retrying in 5s...", err.message);
+      const detail = err.cause?.code || err.message;
+      console.error(`Network error reaching Telegram (${detail}), retrying in 5s...`);
       await new Promise((r) => setTimeout(r, 5000));
     }
   }
 }
 
-
 async function poll() {
+  startHealthServer();
   await verifyBotToken();
   await initDb();
   console.log("Bot is running (long polling)...");
@@ -343,7 +357,8 @@ async function poll() {
         }
       }
     } catch (err) {
-      console.error("Polling error:", err.message);
+      const detail = err.cause?.code || err.message;
+      console.error(`Polling error (${detail}):`, err.message);
       await new Promise((r) => setTimeout(r, 3000));
     }
   }

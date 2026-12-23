@@ -148,6 +148,207 @@ async function getPinnedMemories(limit = 25) {
   return rows;
 }
 
+function cleanDomain(raw) {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//i, "")
+    .split("/")[0]
+    .trim();
+}
+
+async function upsertTarget(rawInput) {
+  if (!pool) return "No DATABASE_URL configured yet.";
+  const parts = rawInput.split("|").map((p) => p.trim());
+  const domain = cleanDomain(parts[0]);
+  if (!domain) {
+    return "Usage: /target <domain> | <stack_notes> | <fp_notes>";
+  }
+  const stackNotes = parts[1] || "";
+  const fpNotes = parts[2] || "";
+
+  const { rows } = await pool.query(
+    `INSERT INTO targets (domain, stack_notes, fp_notes, updated_at)
+     VALUES ($1, $2, $3, NOW())
+     ON CONFLICT (domain) DO UPDATE
+     SET stack_notes = CASE WHEN EXCLUDED.stack_notes <> '' THEN EXCLUDED.stack_notes ELSE targets.stack_notes END,
+         fp_notes = CASE WHEN EXCLUDED.fp_notes <> '' THEN EXCLUDED.fp_notes ELSE targets.fp_notes END,
+         updated_at = NOW()
+     RETURNING id, domain, stack_notes, fp_notes`,
+    [domain, stackNotes, fpNotes]
+  );
+
+  const t = rows[0];
+  return [
+    `TARGET SAVED (#${t.id}) — ${t.domain}`,
+    `Stack: ${t.stack_notes || "none"}`,
+    `False Positives: ${t.fp_notes || "none"}`,
+  ].join("\n");
+}
+
+async function listTargets() {
+  if (!pool) return "No DATABASE_URL configured yet.";
+  const { rows } = await pool.query(
+    "SELECT id, domain, stack_notes, fp_notes FROM targets ORDER BY updated_at DESC LIMIT 15"
+  );
+  if (!rows.length) return "No targets saved yet. Use /target <domain> | <stack> | <fp_notes>";
+
+  return [
+    "SAVED TARGETS",
+    "",
+    ...rows.map((t) =>
+      [
+        `• #${t.id} ${t.domain}`,
+        `  Stack: ${t.stack_notes || "none"}`,
+        `  FP Notes: ${t.fp_notes || "none"}`,
+      ].join("\n")
+    ),
+  ].join("\n\n");
+}
+
+async function addFinding(rawInput) {
+  if (!pool) return "No DATABASE_URL configured yet.";
+  const parts = rawInput.split("|").map((p) => p.trim());
+  const domain = cleanDomain(parts[0]);
+  const severity = (parts[1] || "medium").toLowerCase();
+  const title = parts[2] || "";
+  const endpointAndEvidence = parts[3] || "";
+  const remediation = parts[4] || "";
+
+  if (!domain || !title) {
+    return "Usage: /finding <domain> | <severity> | <title> | <endpoint/evidence> | <remediation>";
+  }
+
+  const targetRes = await pool.query(
+    `INSERT INTO targets (domain, updated_at)
+     VALUES ($1, NOW())
+     ON CONFLICT (domain) DO UPDATE SET updated_at = NOW()
+     RETURNING id, domain`,
+    [domain]
+  );
+  const target = targetRes.rows[0];
+
+  const [endpointPart, ...evidenceRest] = endpointAndEvidence.split("::");
+  const endpoint = evidenceRest.length ? endpointPart.trim() : endpointAndEvidence;
+  const evidence = evidenceRest.length ? evidenceRest.join("::").trim() : endpointAndEvidence;
+
+  const { rows } = await pool.query(
+    `INSERT INTO findings (target_id, title, endpoint, severity, status, evidence, remediation)
+     VALUES ($1, $2, $3, $4, 'open', $5, $6)
+     RETURNING id, title, endpoint, severity, status`,
+    [target.id, title, endpoint, severity, evidence, remediation]
+  );
+
+  const f = rows[0];
+  return [
+    `FINDING LOGGED (#${f.id}) — ${target.domain}`,
+    `Severity: ${f.severity} | Status: ${f.status}`,
+    `Title: ${f.title}`,
+    `Target/Evidence: ${f.endpoint || "none"}`,
+  ].join("\n");
+}
+
+async function listFindings(filterDomain = "") {
+  if (!pool) return "No DATABASE_URL configured yet.";
+  const domain = cleanDomain(filterDomain);
+
+  const query = domain
+    ? `SELECT f.id, t.domain, f.title, f.endpoint, f.severity, f.status, f.remediation
+       FROM findings f
+       JOIN targets t ON t.id = f.target_id
+       WHERE t.domain = $1
+       ORDER BY f.id DESC LIMIT 15`
+    : `SELECT f.id, t.domain, f.title, f.endpoint, f.severity, f.status, f.remediation
+       FROM findings f
+       LEFT JOIN targets t ON t.id = f.target_id
+       ORDER BY f.id DESC LIMIT 15`;
+
+  const { rows } = domain ? await pool.query(query, [domain]) : await pool.query(query);
+  if (!rows.length) {
+    return domain ? `No findings logged for ${domain}.` : "No findings logged yet.";
+  }
+
+  return [
+    domain ? `FINDINGS — ${domain}` : "RECENT FINDINGS",
+    "",
+    ...rows.map((f) =>
+      [
+        `• #${f.id} [${f.severity.toUpperCase()} | ${f.status}] ${f.title}`,
+        `  Host: ${f.domain || "unassigned"} | Ref: ${f.endpoint || "none"}`,
+        f.remediation ? `  Fix: ${f.remediation}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n")
+    ),
+  ].join("\n\n");
+}
+
+async function addLesson(rawInput) {
+  if (!pool) return "No DATABASE_URL configured yet.";
+  const parts = rawInput.split("|").map((p) => p.trim());
+  const topic = parts[0] || "";
+  const mechanic = parts[1] || "";
+  const verification = parts[2] || "";
+  const fix = parts[3] || "";
+
+  if (!topic || !mechanic) {
+    return "Usage: /lesson <topic> | <mechanic> | <verification> | <fix>";
+  }
+
+  const { rows } = await pool.query(
+    `INSERT INTO lessons (topic, mechanic, verification, fix)
+     VALUES ($1, $2, $3, $4)
+     RETURNING id, topic, mechanic, verification, fix`,
+    [topic, mechanic, verification, fix]
+  );
+
+  const l = rows[0];
+  return [
+    `LESSON SAVED (#${l.id}) — ${l.topic}`,
+    `Mechanic: ${l.mechanic}`,
+    l.verification ? `Verify: ${l.verification}` : null,
+    l.fix ? `Fix: ${l.fix}` : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+async function listLessons(filterTopic = "") {
+  if (!pool) return "No DATABASE_URL configured yet.";
+  const q = filterTopic.trim().toLowerCase();
+
+  const { rows } = q
+    ? await pool.query(
+        `SELECT id, topic, mechanic, verification, fix
+         FROM lessons
+         WHERE LOWER(topic) LIKE $1 OR LOWER(mechanic) LIKE $1
+         ORDER BY id DESC LIMIT 15`,
+        [`%${q}%`]
+      )
+    : await pool.query(
+        "SELECT id, topic, mechanic, verification, fix FROM lessons ORDER BY id DESC LIMIT 15"
+      );
+
+  if (!rows.length) {
+    return q ? `No lessons matching "${filterTopic.trim()}".` : "No lessons saved yet.";
+  }
+
+  return [
+    q ? `LESSONS — ${filterTopic.trim()}` : "SAVED LESSONS",
+    "",
+    ...rows.map((l) =>
+      [
+        `• #${l.id} ${l.topic}`,
+        `  Mechanic: ${l.mechanic}`,
+        l.verification ? `  Verify: ${l.verification}` : null,
+        l.fix ? `  Fix: ${l.fix}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n")
+    ),
+  ].join("\n\n");
+}
+
 async function loadKnowledgeFiles() {
   try {
     const entries = await fs.readdir(KNOWLEDGE_DIR, { withFileTypes: true });
@@ -423,6 +624,14 @@ const MODE_INSTRUCTIONS = {
 - Turn raw thoughts/tasks into: Action Items, Blockers/Risks, Parked Ideas.
 - End with the single highest-impact next step to take right now.`,
 
+  triage: `MODE: /triage (Raw Headers, Cookies, JS & Response Triage)
+- Inspect the pasted headers, cookies, code/JS snippet, or HTTP response for tech stack clues, missing/weak security headers, cookie flags (HttpOnly, Secure, SameSite), CORS risks, and exposed endpoints/keys.
+- Rank the top leads by impact and explain (1) why it matters, (2) how to verify manually with curl/Burp, and (3) how a developer fixes it.`,
+
+  diff: `MODE: /diff (Request & Response Comparison for Auth / IDOR Clues)
+- Compare the two pasted requests or responses side-by-side (status codes, headers, response body structure, error messages, auth/role context).
+- Highlight authorization, object-ownership (IDOR), privilege-boundary, or state-leak clues and give exact manual follow-up checks to confirm or rule out a real flaw.`,
+
   general: `MODE: Auto-Triage
 - If it is a raw brain dump: extract Action Items, Blockers/Bugs, Parked Ideas + single highest-impact next step.
 - If it is recon/pentest notes or tool output: summarize attack surface + top 3-5 prioritized manual checks.
@@ -430,7 +639,7 @@ const MODE_INSTRUCTIONS = {
 };
 
 function parseModeAndInput(text) {
-  const match = text.match(/^\/(build|recon|plan)(?:\s+([\s\S]*))?$/i);
+  const match = text.match(/^\/(build|recon|plan|triage|diff)(?:\s+([\s\S]*))?$/i);
   if (!match) {
     return { mode: "general", input: text };
   }
@@ -527,6 +736,8 @@ async function handleMessage(msg) {
         "/build <prompt> — architecture, code & debugging",
         "/recon <notes/output> — attack surface & manual checks",
         "/plan <brain dump> — tasks, blockers, parked ideas & next step",
+        "/triage <headers/resp/JS> — spot weaknesses & manual checks",
+        "/diff <req/resp A vs B> — compare auth & IDOR clues",
         "",
         "Quick checks:",
         "/headers <url> — inspect HTTP response & security headers",
@@ -534,12 +745,49 @@ async function handleMessage(msg) {
         "/cve <id or query> — query NVD & CISA KEV status",
         "/wordlist <goal> — targeted wordlist guidance",
         "",
+        "Tracker commands:",
+        "/target <domain> | <stack> | <fp_notes> — save/update target",
+        "/targets — list saved targets",
+        "/finding <domain> | <sev> | <title> | <ref> | <fix> — log finding",
+        "/findings [domain] — list logged findings",
+        "/lesson <topic> | <mechanic> | <verify> | <fix> — save lesson",
+        "/lessons [topic] — list saved lessons",
+        "",
         "Memory commands:",
         "/pin <rule or lesson> — save a permanent rule",
         "/notes — view last 10 saved notes",
         "/clear — delete all saved notes",
       ].join("\n")
     );
+  }
+
+  if (text === "/targets") {
+    return sendMessage(chatId, await listTargets());
+  }
+
+  if (text === "/target" || text.startsWith("/target ")) {
+    const payload = text.replace(/^\/target\s*/i, "").trim();
+    return sendMessage(chatId, await upsertTarget(payload));
+  }
+
+  if (text === "/findings" || text.startsWith("/findings ")) {
+    const filterDomain = text.replace(/^\/findings\s*/i, "").trim();
+    return sendMessage(chatId, await listFindings(filterDomain));
+  }
+
+  if (text === "/finding" || text.startsWith("/finding ")) {
+    const payload = text.replace(/^\/finding\s*/i, "").trim();
+    return sendMessage(chatId, await addFinding(payload));
+  }
+
+  if (text === "/lessons" || text.startsWith("/lessons ")) {
+    const filterTopic = text.replace(/^\/lessons\s*/i, "").trim();
+    return sendMessage(chatId, await listLessons(filterTopic));
+  }
+
+  if (text === "/lesson" || text.startsWith("/lesson ")) {
+    const payload = text.replace(/^\/lesson\s*/i, "").trim();
+    return sendMessage(chatId, await addLesson(payload));
   }
 
   if (text === "/notes") {
@@ -602,6 +850,8 @@ async function handleMessage(msg) {
   const lower = input.toLowerCase();
   const tag =
     mode === "recon" ||
+    mode === "triage" ||
+    mode === "diff" ||
     lower.includes("nmap") ||
     lower.includes("ffuf") ||
     lower.includes("sqli") ||

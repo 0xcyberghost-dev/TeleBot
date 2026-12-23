@@ -32,6 +32,8 @@ const CISA_KEV_URL =
 const MAX_SEEN_IDS = 1000;
 const seenUpdateIds = new Set();
 const seenMessageKeys = new Set();
+const seenCallbackIds = new Set();
+const pendingActions = new Map();
 
 function markSeen(set, key) {
   if (!key) return false;
@@ -42,6 +44,16 @@ function markSeen(set, key) {
     set.delete(oldest);
   }
   return false;
+}
+
+function storePendingAction(payload) {
+  const token = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  pendingActions.set(token, payload);
+  if (pendingActions.size > 200) {
+    const oldest = pendingActions.keys().next().value;
+    pendingActions.delete(oldest);
+  }
+  return token;
 }
 
 const hasValidDbUrl =
@@ -181,8 +193,9 @@ async function upsertTarget(rawInput) {
   const t = rows[0];
   return [
     `TARGET SAVED (#${t.id}) — ${t.domain}`,
-    `Stack: ${t.stack_notes || "none"}`,
-    `False Positives: ${t.fp_notes || "none"}`,
+    "",
+    `  • Stack: ${t.stack_notes || "none"}`,
+    `  • False Positives: ${t.fp_notes || "none"}`,
   ].join("\n");
 }
 
@@ -242,9 +255,10 @@ async function addFinding(rawInput) {
   const f = rows[0];
   return [
     `FINDING LOGGED (#${f.id}) — ${target.domain}`,
-    `Severity: ${f.severity} | Status: ${f.status}`,
-    `Title: ${f.title}`,
-    `Target/Evidence: ${f.endpoint || "none"}`,
+    "",
+    `  • Severity: ${f.severity} | Status: ${f.status}`,
+    `  • Title: ${f.title}`,
+    `  • Target/Evidence: ${f.endpoint || "none"}`,
   ].join("\n");
 }
 
@@ -305,9 +319,10 @@ async function addLesson(rawInput) {
   const l = rows[0];
   return [
     `LESSON SAVED (#${l.id}) — ${l.topic}`,
-    `Mechanic: ${l.mechanic}`,
-    l.verification ? `Verify: ${l.verification}` : null,
-    l.fix ? `Fix: ${l.fix}` : null,
+    "",
+    `  • Mechanic: ${l.mechanic}`,
+    l.verification ? `  • Verify: ${l.verification}` : null,
+    l.fix ? `  • Fix: ${l.fix}` : null,
   ]
     .filter(Boolean)
     .join("\n");
@@ -412,28 +427,47 @@ async function checkHeaders(input) {
     const found = keys
       .map((k) => {
         const val = res.headers.get(k);
-        return val ? `- ${k}: ${val}` : null;
+        return val ? `  • ${k}: ${val}` : null;
       })
       .filter(Boolean);
 
-    return [
+    const report = [
       `HEADERS REPORT — ${target}`,
       "",
       `Status: ${res.status}`,
       "",
       "Headers Found:",
-      found.length ? found.join("\n") : "- none from checked list",
+      found.length ? found.join("\n") : "  • none from checked list",
     ].join("\n");
+
+    const host = cleanDomain(target);
+    const triageToken = storePendingAction({ mode: "triage", input: report });
+    const curlToken = storePendingAction({
+      mode: "curl",
+      input: `inspect response headers, redirect behavior, and CORS preflight on ${target}`,
+    });
+
+    const replyMarkup = {
+      inline_keyboard: [
+        [
+          { text: "Triage Headers", callback_data: `act:${triageToken}` },
+          { text: "Check DNS", callback_data: `dns:${host}` },
+        ],
+        [{ text: "Curl Checks", callback_data: `act:${curlToken}` }],
+      ],
+    };
+
+    return { text: report, replyMarkup };
   } catch (err) {
-    return `Header check failed: ${err.message}`;
+    return { text: `Header check failed: ${err.message}`, replyMarkup: null };
   } finally {
     clearTimeout(timeout);
   }
 }
 
 async function checkDns(domain) {
-  const host = domain.replace(/^https?:\/\//i, "").split("/")[0].trim();
-  if (!host) return "Usage: /dns <domain>";
+  const host = cleanDomain(domain);
+  if (!host) return { text: "Usage: /dns <domain>", replyMarkup: null };
 
   const safe = async (fn) => {
     try {
@@ -461,7 +495,7 @@ async function checkDns(domain) {
     ? txt.map((t) => `  • ${t.join("")}`).join("\n")
     : "  • none";
 
-  return [
+  const report = [
     `DNS REPORT — ${host}`,
     "",
     "A Records:",
@@ -476,6 +510,19 @@ async function checkDns(domain) {
     "TXT Records:",
     txtFormatted,
   ].join("\n");
+
+  const reconToken = storePendingAction({ mode: "recon", input: report });
+  const replyMarkup = {
+    inline_keyboard: [
+      [
+        { text: "Recon Plan", callback_data: `act:${reconToken}` },
+        { text: "Check Headers", callback_data: `hdr:${host}` },
+      ],
+      [{ text: "Save Target", callback_data: `save_t:${host}` }],
+    ],
+  };
+
+  return { text: report, replyMarkup };
 }
 
 async function lookupKevIds(cveIds) {
@@ -605,41 +652,60 @@ function getWordlistRecommendation(rawGoal) {
 
 const BASE_SYSTEM_PROMPT = `You are my personal technical co-pilot, info-dump organizer, and authorized security testing assistant.
 
-Core Operating Rules:
-- Keep responses sharp, direct, structured, and immediately actionable.
-- Respect all rules in the loaded knowledge files and pinned memories.
-- For security/recon queries, assume authorized labs or targets I explicitly own/test; focus on attack surface mapping, manual verification steps, and safe tooling commands.
-- For build/architecture questions, favor clean, practical, low-cost/free-tier solutions with strong security defaults (parameterized queries, server-side authorization, safe cookie/session handling).`;
+Output Layout Rules (Strictly Follow):
+- Use clear UPPERCASE section labels with a blank line before and after each section.
+- Keep paragraphs short (2-3 sentences max) and use concise bullet points ("  • ") for lists.
+- Never use Markdown tables ("| col | col |" or "|---|").
+- Never hide CLI commands inside sentences or bullet text; put every command on its own line inside a \`\`\`bash block with a brief label above it so commands stand out clearly and distinctly.
+- Explain the "why" briefly so I learn the mechanics, without fluff or generic disclaimers.
+- Respect all rules in the loaded knowledge files and pinned memories.`;
 
 const MODE_INSTRUCTIONS = {
   build: `MODE: /build (Software & Architecture)
-- Design or debug cleanly using my stack and security rules from the knowledge files.
-- Give concrete file/endpoint/schema/code steps, edge cases, and security checks. Avoid bloat.`,
+- Structure with clear sections: APPROACH, IMPLEMENTATION STEPS, SECURITY & EDGE CASES.
+- Give concrete file/endpoint/schema/code steps tailored to my stack. Avoid bloat.`,
 
   recon: `MODE: /recon (Authorized Reconnaissance & Pentest Triage)
-- Break down the attack surface (hosts/ports/endpoints, parameters, auth/session signals, tech stack).
-- Provide prioritized manual verification checks and specific CLI/testing commands tailored to what was observed.`,
+- Structure with clear sections: ATTACK SURFACE, STEP-BY-STEP WORKFLOW, FALSE POSITIVES, TOP MANUAL CHECKS.
+- Keep pipeline step outputs aligned with the next step's input format and use verified CLI syntax only.`,
 
   plan: `MODE: /plan (Execution & Prioritization)
-- Turn raw thoughts/tasks into: Action Items, Blockers/Risks, Parked Ideas.
-- End with the single highest-impact next step to take right now.`,
+- Structure with clear sections: ACTION ITEMS, BLOCKERS & RISKS, PARKED IDEAS, NEXT STEP.
+- End with one concrete next action to take right now.`,
 
   triage: `MODE: /triage (Raw Headers, Cookies, JS & Response Triage)
-- Inspect the pasted headers, cookies, code/JS snippet, or HTTP response for tech stack clues, missing/weak security headers, cookie flags (HttpOnly, Secure, SameSite), CORS risks, and exposed endpoints/keys.
-- Rank the top leads by impact and explain (1) why it matters, (2) how to verify manually with curl/Burp, and (3) how a developer fixes it.`,
+- Structure with clear sections: OBSERVED SIGNALS, TOP FINDINGS & WHY, MANUAL VERIFICATION, HARDENING FIX.
+- Rank leads by impact and cover cookie flags, headers, CORS, or exposed secrets/routes.`,
 
   diff: `MODE: /diff (Request & Response Comparison for Auth / IDOR Clues)
-- Compare the two pasted requests or responses side-by-side (status codes, headers, response body structure, error messages, auth/role context).
-- Highlight authorization, object-ownership (IDOR), privilege-boundary, or state-leak clues and give exact manual follow-up checks to confirm or rule out a real flaw.`,
+- Structure with clear sections: KEY DIFFERENCES, ACCESS CONTROL / IDOR CLUES, VERIFICATION STEPS, REMEDIATION.
+- Compare status codes, headers, body shape, error messages, and auth/role context.`,
+
+  review: `MODE: /review (Builder-vs.-Breaker Code Review)
+- Structure with clear sections: BREAKER VIEW (FLAWS), BUILDER VIEW (CLEAN FIX), HOW TO VERIFY.
+- Spot access control, ownership, input validation, injection, or config risks first, then show the clean fix.`,
+
+  drill: `MODE: /drill (Interactive Bug-Bounty & Security Practice Drill)
+- Structure with clear sections: SCENARIO, YOUR TASK, HINT / CHECKLIST.
+- If the user submits their own test plan or answer, structure with: WHAT YOU NAILED, MISSED ANGLES & TRAPS, CLEAN FIX.`,
+
+  curl: `MODE: /curl (Standalone Curl Builder & Flag Explainer)
+- Structure with clear sections: COMMAND, FLAG BREAKDOWN, WHAT TO WATCH FOR.
+- Put the exact verified \`curl\` command inside its own standalone \`\`\`bash block under COMMAND.
+- Under FLAG BREAKDOWN, list each flag used and explain what it does in plain language.
+- Never invent non-existent \`curl\` flags.`,
 
   general: `MODE: Auto-Triage
-- If it is a raw brain dump: extract Action Items, Blockers/Bugs, Parked Ideas + single highest-impact next step.
-- If it is recon/pentest notes or tool output: summarize attack surface + top 3-5 prioritized manual checks.
-- If it is a build/code question: give a direct, secure implementation answer.`,
+- Structure cleanly with clear section labels and blank lines.
+- If raw notes: ACTION ITEMS, BLOCKERS / BUGS, PARKED IDEAS, NEXT STEP.
+- If recon/output: SUMMARY, TOP MANUAL CHECKS, NEXT COMMAND.
+- If build/code question: DIRECT ANSWER, STEPS & SECURITY CHECKS.`,
 };
 
 function parseModeAndInput(text) {
-  const match = text.match(/^\/(build|recon|plan|triage|diff)(?:\s+([\s\S]*))?$/i);
+  const match = text.match(
+    /^\/(build|recon|plan|triage|diff|review|drill|curl)(?:\s+([\s\S]*))?$/i
+  );
   if (!match) {
     return { mode: "general", input: text };
   }
@@ -647,6 +713,84 @@ function parseModeAndInput(text) {
     mode: match[1].toLowerCase(),
     input: (match[2] || "").trim(),
   };
+}
+
+function extractCommandBlocks(text) {
+  const parts = text.split(/(```[\s\S]*?```)/g);
+  const commandStarter =
+    /^(?:subfinder|dnsx|httpx|ffuf|gobuster|katana|waybackurls|curl|dig|nmap|sqlmap|hydra|hashcat|john|smbclient|enum4linux|git|npm|node)\b/i;
+
+  return parts
+    .map((part) => {
+      if (part.startsWith("```") && part.endsWith("```")) {
+        return part.trim();
+      }
+
+      const lines = part.split("\n");
+      const out = [];
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) {
+          out.push("");
+          continue;
+        }
+
+        const bulletMatch = line.match(/^(?:[-*•]|\d+[.)])\s+`([^`\n]+)`$/);
+        const standaloneBacktick = line.match(/^`([^`\n]+)`$/);
+        const rawCmd =
+          bulletMatch?.[1] ||
+          standaloneBacktick?.[1] ||
+          (commandStarter.test(line) ? line : null);
+
+        if (rawCmd && !rawCmd.includes("  • ")) {
+          out.push("");
+          out.push("```bash");
+          out.push(rawCmd.trim());
+          out.push("```");
+          out.push("");
+        } else {
+          out.push(rawLine.replace(/[ \t]+$/g, ""));
+        }
+      }
+
+      return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+    })
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function formatTelegramText(rawText) {
+  const text = String(rawText || "").replace(/\r\n/g, "\n").trim();
+  if (!text) return "";
+
+  const parts = text.split(/(```[\s\S]*?```)/g);
+  const cleanedParts = parts.map((part) => {
+    if (part.startsWith("```") && part.endsWith("```")) {
+      return part.trim();
+    }
+
+    const lines = part
+      .split("\n")
+      .filter((line) => !/^\s*\|?[\s:-]+\|[\s|:-]*$/.test(line))
+      .map((line) => {
+        if (/^\s*\|.*\|\s*$/.test(line)) {
+          const cells = line
+            .trim()
+            .replace(/^\|/, "")
+            .replace(/\|$/, "")
+            .split("|")
+            .map((c) => c.trim())
+            .filter(Boolean);
+          return cells.length ? `  • ${cells.join(" — ")}` : "";
+        }
+        return line.replace(/[ \t]+$/g, "");
+      });
+
+    return lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  });
+
+  return extractCommandBlocks(cleanedParts.filter(Boolean).join("\n\n"));
 }
 
 async function askGroq(mode, userInput, knowledgeText, pinnedMemories, recentNotes) {
@@ -695,17 +839,95 @@ async function askGroq(mode, userInput, knowledgeText, pinnedMemories, recentNot
   return data.choices?.[0]?.message?.content?.trim() || "No response from model.";
 }
 
-async function sendMessage(chatId, text) {
-  const chunks = text.match(/[\s\S]{1,4000}/g) || [text];
-  for (const chunk of chunks) {
+async function sendMessage(chatId, text, replyMarkup = null) {
+  const formatted = formatTelegramText(text);
+  const chunks = formatted.match(/[\s\S]{1,3800}/g) || [formatted];
+  for (let i = 0; i < chunks.length; i++) {
+    const isLast = i === chunks.length - 1;
+    const payload = { chat_id: chatId, text: chunks[i] };
+    if (isLast && replyMarkup) {
+      payload.reply_markup = replyMarkup;
+    }
     const res = await fetch(`${TG_API}/sendMessage`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text: chunk }),
+      body: JSON.stringify(payload),
     });
     const result = await res.json();
     if (!result.ok) {
       console.error("Telegram sendMessage failed:", result);
+    }
+  }
+}
+
+async function answerCallbackQuery(callbackQueryId, text = "") {
+  try {
+    await fetch(`${TG_API}/answerCallbackQuery`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ callback_query_id: callbackQueryId, text }),
+    });
+  } catch (err) {
+    console.error("answerCallbackQuery failed:", err.message);
+  }
+}
+
+async function handleCallbackQuery(cb) {
+  const cbId = cb.id;
+  const userId = String(cb.from?.id || "");
+  const chatId = cb.message?.chat?.id;
+  const data = String(cb.data || "");
+
+  if (userId !== String(ALLOWED_USER_ID)) return;
+  if (cbId && markSeen(seenCallbackIds, cbId)) {
+    console.log("Skipping duplicate callback_query:", cbId);
+    return;
+  }
+
+  await answerCallbackQuery(cbId);
+  if (!chatId || !data) return;
+
+  if (data.startsWith("hdr:")) {
+    const target = data.slice(4).trim();
+    const { text, replyMarkup } = await checkHeaders(target);
+    return sendMessage(chatId, text, replyMarkup);
+  }
+
+  if (data.startsWith("dns:")) {
+    const domain = data.slice(4).trim();
+    const { text, replyMarkup } = await checkDns(domain);
+    return sendMessage(chatId, text, replyMarkup);
+  }
+
+  if (data.startsWith("save_t:")) {
+    const domain = data.slice(7).trim();
+    const result = await upsertTarget(domain);
+    return sendMessage(chatId, result);
+  }
+
+  if (data.startsWith("act:")) {
+    const token = data.slice(4).trim();
+    const action = pendingActions.get(token);
+    if (!action) {
+      return sendMessage(chatId, "Action expired. Re-run /headers or /dns first.");
+    }
+    const [knowledgeText, pinnedMemories, recentNotes] = await Promise.all([
+      loadKnowledgeFiles(),
+      getPinnedMemories(),
+      getRecentNotes(3),
+    ]);
+    try {
+      const reply = await askGroq(
+        action.mode,
+        action.input,
+        knowledgeText,
+        pinnedMemories,
+        recentNotes
+      );
+      return sendMessage(chatId, reply);
+    } catch (err) {
+      console.error(err);
+      return sendMessage(chatId, `Error: ${err.message}`);
     }
   }
 }
@@ -730,33 +952,38 @@ async function handleMessage(msg) {
     return sendMessage(
       chatId,
       [
-        "Ready. Send raw notes, recon snippets, or dev questions.",
+        "READY",
         "",
-        "Modes:",
-        "/build <prompt> — architecture, code & debugging",
-        "/recon <notes/output> — attack surface & manual checks",
-        "/plan <brain dump> — tasks, blockers, parked ideas & next step",
-        "/triage <headers/resp/JS> — spot weaknesses & manual checks",
-        "/diff <req/resp A vs B> — compare auth & IDOR clues",
+        "Send raw notes, recon snippets, or dev questions.",
         "",
-        "Quick checks:",
-        "/headers <url> — inspect HTTP response & security headers",
-        "/dns <domain> — check A, CNAME, MX & TXT records",
-        "/cve <id or query> — query NVD & CISA KEV status",
-        "/wordlist <goal> — targeted wordlist guidance",
+        "MODES",
+        "  • /build <prompt> — architecture, code & debugging",
+        "  • /recon <notes/output> — attack surface & manual checks",
+        "  • /plan <brain dump> — tasks, blockers, parked ideas & next step",
+        "  • /triage <headers/resp/JS> — spot weaknesses & manual checks",
+        "  • /diff <req/resp A vs B> — compare auth & IDOR clues",
+        "  • /review <code> — breaker flaws + builder fixes",
+        "  • /drill <topic or plan> — interactive security practice scenario",
+        "  • /curl <goal> — standalone curl block + flag breakdown",
         "",
-        "Tracker commands:",
-        "/target <domain> | <stack> | <fp_notes> — save/update target",
-        "/targets — list saved targets",
-        "/finding <domain> | <sev> | <title> | <ref> | <fix> — log finding",
-        "/findings [domain] — list logged findings",
-        "/lesson <topic> | <mechanic> | <verify> | <fix> — save lesson",
-        "/lessons [topic] — list saved lessons",
+        "QUICK CHECKS",
+        "  • /headers <url> — inspect HTTP response & security headers",
+        "  • /dns <domain> — check A, CNAME, MX & TXT records",
+        "  • /cve <id or query> — query NVD & CISA KEV status",
+        "  • /wordlist <goal> — targeted wordlist guidance",
         "",
-        "Memory commands:",
-        "/pin <rule or lesson> — save a permanent rule",
-        "/notes — view last 10 saved notes",
-        "/clear — delete all saved notes",
+        "TRACKER COMMANDS",
+        "  • /target <domain> | <stack> | <fp_notes> — save/update target",
+        "  • /targets — list saved targets",
+        "  • /finding <domain> | <sev> | <title> | <ref> | <fix> — log finding",
+        "  • /findings [domain] — list logged findings",
+        "  • /lesson <topic> | <mechanic> | <verify> | <fix> — save lesson",
+        "  • /lessons [topic] — list saved lessons",
+        "",
+        "MEMORY COMMANDS",
+        "  • /pin <rule or lesson> — save a permanent rule",
+        "  • /notes — view last 10 saved notes",
+        "  • /clear — delete all saved notes",
       ].join("\n")
     );
   }
@@ -821,7 +1048,8 @@ async function handleMessage(msg) {
     if (!target) {
       return sendMessage(chatId, "Usage: /headers <url or domain>");
     }
-    return sendMessage(chatId, await checkHeaders(target));
+    const { text: report, replyMarkup } = await checkHeaders(target);
+    return sendMessage(chatId, report, replyMarkup);
   }
 
   if (text === "/dns" || text.startsWith("/dns ")) {
@@ -829,7 +1057,8 @@ async function handleMessage(msg) {
     if (!domain) {
       return sendMessage(chatId, "Usage: /dns <domain>");
     }
-    return sendMessage(chatId, await checkDns(domain));
+    const { text: report, replyMarkup } = await checkDns(domain);
+    return sendMessage(chatId, report, replyMarkup);
   }
 
   if (text === "/cve" || text.startsWith("/cve ")) {
@@ -852,13 +1081,19 @@ async function handleMessage(msg) {
     mode === "recon" ||
     mode === "triage" ||
     mode === "diff" ||
+    mode === "drill" ||
+    mode === "curl" ||
     lower.includes("nmap") ||
     lower.includes("ffuf") ||
     lower.includes("sqli") ||
     lower.includes("burp") ||
     lower.includes("jwt")
       ? "recon"
-      : mode === "build" || lower.includes("bug") || lower.includes("error") || lower.includes("cors")
+      : mode === "build" ||
+        mode === "review" ||
+        lower.includes("bug") ||
+        lower.includes("error") ||
+        lower.includes("cors")
       ? "bug"
       : mode === "plan"
       ? "plan"
@@ -927,6 +1162,8 @@ async function poll() {
           offset = Math.max(offset, update.update_id + 1);
           if (update.message) {
             await handleMessage(update.message);
+          } else if (update.callback_query) {
+            await handleCallbackQuery(update.callback_query);
           }
         }
       }

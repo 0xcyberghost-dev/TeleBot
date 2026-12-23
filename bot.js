@@ -301,14 +301,23 @@ async function handleMessage(msg) {
 }
 
 async function verifyBotToken() {
-  const res = await fetch(`${TG_API}/getMe`);
-  const data = await res.json();
-  if (!data.ok) {
-    console.error("Invalid TELEGRAM_BOT_TOKEN:", data);
-    process.exit(1);
+  while (true) {
+    try {
+      const res = await fetch(`${TG_API}/getMe`);
+      const data = await res.json();
+      if (!data.ok) {
+        console.error("Invalid TELEGRAM_BOT_TOKEN:", data);
+        process.exit(1);
+      }
+      console.log(`Connected to Telegram bot: @${data.result.username} (id: ${data.result.id})`);
+      return;
+    } catch (err) {
+      console.error("Network error reaching Telegram, retrying in 5s...", err.message);
+      await new Promise((r) => setTimeout(r, 5000));
+    }
   }
-  console.log(`Connected to Telegram bot: @${data.result.username} (id: ${data.result.id})`);
 }
+
 
 async function poll() {
   await verifyBotToken();

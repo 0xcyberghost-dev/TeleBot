@@ -136,22 +136,33 @@ async function checkHeaders(input) {
       redirect: "manual",
       signal: controller.signal,
     });
+
     const keys = [
       "server",
       "content-security-policy",
       "strict-transport-security",
       "x-frame-options",
       "x-content-type-options",
+      "referrer-policy",
       "access-control-allow-origin",
       "location",
     ];
-    const lines = [`HTTP ${res.status} — ${target}`];
-    for (const k of keys) {
-      const val = res.headers.get(k);
-      if (val) lines.push(`${k}: ${val}`);
-    }
-    if (lines.length === 1) lines.push("No notable security headers found.");
-    return lines.join("\n");
+
+    const found = keys
+      .map((k) => {
+        const val = res.headers.get(k);
+        return val ? `  • ${k}: ${val}` : null;
+      })
+      .filter(Boolean);
+
+    return [
+      `HEADERS REPORT — ${target}`,
+      "",
+      `Status: ${res.status}`,
+      "",
+      "Headers Found:",
+      found.length ? found.join("\n") : "  • none from checked list",
+    ].join("\n");
   } catch (err) {
     return `Header check failed: ${err.message}`;
   } finally {
@@ -178,16 +189,32 @@ async function checkDns(domain) {
     safe(() => dns.resolveTxt(host)),
   ]);
 
-  const out = [`DNS — ${host}`];
-  out.push(`A: ${a.length ? a.join(", ") : "none"}`);
-  out.push(`CNAME: ${cname.length ? cname.join(", ") : "none"}`);
-  out.push(
-    `MX: ${mx.length ? mx.map((r) => `${r.exchange} (${r.priority})`).join(", ") : "none"}`
-  );
-  out.push(
-    `TXT: ${txt.length ? txt.map((t) => t.join("")).join(" | ") : "none"}`
-  );
-  return out.join("\n");
+  const mxFormatted = mx.length
+    ? mx
+        .sort((x, y) => x.priority - y.priority)
+        .map((r) => `  • ${r.exchange} (priority ${r.priority})`)
+        .join("\n")
+    : "  • none";
+
+  const txtFormatted = txt.length
+    ? txt.map((t) => `  • ${t.join("")}`).join("\n")
+    : "  • none";
+
+  return [
+    `DNS REPORT — ${host}`,
+    "",
+    "A Records:",
+    `  • ${a.length ? a.join(", ") : "none"}`,
+    "",
+    "CNAME:",
+    `  • ${cname.length ? cname.join(", ") : "none"}`,
+    "",
+    "MX Records:",
+    mxFormatted,
+    "",
+    "TXT Records:",
+    txtFormatted,
+  ].join("\n");
 }
 
 const BASE_SYSTEM_PROMPT = `You are my personal technical co-pilot, info-dump organizer, and authorized security testing assistant.
